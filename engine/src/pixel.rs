@@ -1041,7 +1041,9 @@ impl LayerFrame<'_> {
             Direction::TopToBottom | Direction::BottomToTop => x,
         };
         let row = (f64::from(across) / self.layer.width).floor() as i64;
-        self.tile(travel(self.layer.direction, x, y)) + row
+        // Wrapping: a width near 0 saturates both terms, and a draw must never panic.
+        self.tile(travel(self.layer.direction, x, y))
+            .wrapping_add(row)
     }
 
     /// A noise pixel's level: eased from one random level to the next over each cycle. Each
@@ -1053,7 +1055,8 @@ impl LayerFrame<'_> {
         let within = cycles - cycle;
         let eased = within * within * (3.0 - 2.0 * within);
         let from = random(self.seed, x, y, cycle as i64);
-        let to = random(self.seed, x, y, cycle as i64 + 1);
+        // Wrapping: a huge phase or a tiny speed saturates `cycle`.
+        let to = random(self.seed, x, y, (cycle as i64).wrapping_add(1));
         from + (to - from) * eased
     }
 
