@@ -1,6 +1,7 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -124,6 +125,79 @@ fn the_engine_keeps_serving_when_its_stdout_is_closed() {
         engine.0.try_wait().unwrap().is_none(),
         "the engine died after printing its banner to a closed stdout"
     );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The status line of the engine's answer to MIDI posted to its API.
+fn post_midi(address: &str, message: &[u8]) -> String {
+    let body = serde_json::json!({ "message": message }).to_string();
+    let mut stream = TcpStream::connect(address).expect("the engine is gone");
+    write!(
+        stream,
+        "POST /api/midi HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+/// A log the engine can't write, such as a launchd log on a full disk, must not stop the light:
+/// selecting a song and reloading the show both log a line from the render loop.
+#[test]
+fn the_engine_keeps_rendering_when_its_stderr_can_no_longer_be_written() {
+    let show = std::env::temp_dir().join(format!("blimey-closed-stderr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&show);
+    copy_dir(Path::new(&format!("{FIXTURES}/shows/cues")), &show);
+    let mut child = blimey()
+        .arg("fire")
+        .arg(&show)
+        .args(["--set", "dimmer-par", "dimmer=0%"])
+        .args(["--listen", "127.0.0.1:0", "--edit"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut banner = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    drop(child.stderr.take());
+    let mut engine = Running(child);
+    let address = banner
+        .trim()
+        .strip_prefix("streaming on ws://")
+        .and_then(|url| url.strip_suffix("/ws"))
+        .unwrap()
+        .to_string();
+
+    let selected = post_midi(&address, &[0xC1, 1]);
+    let song = show.join("songs/first.yaml");
+    let edited = fs::read_to_string(&song).unwrap() + "\n";
+    fs::write(&song, edited).unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    assert!(selected.contains("204"), "{selected}");
+    assert!(
+        engine.0.try_wait().unwrap().is_none(),
+        "the engine died writing its log to a closed stderr"
+    );
+    let fired = post_midi(&address, &[0x91, 37, 127]);
+    assert!(fired.contains("204"), "{fired}");
+    fs::remove_dir_all(show).unwrap();
 }
 
 #[tokio::test]
