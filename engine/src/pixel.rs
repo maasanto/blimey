@@ -26,6 +26,9 @@ use crate::{ArtNetFrames, DMX_CHANNELS, Show, Universes};
 
 /// Layers a pixel cue may stack (plan §16), so 8 universes of grids still render in 5 ms.
 const MAX_LAYERS: usize = 8;
+/// A sparkle draws each pixel `repeat` times a frame: 16 keeps eight such layers on the largest
+/// rig within a third of the frame.
+const MAX_REPEAT: u32 = 16;
 const WHOLE_CANVAS: Canvas = Canvas {
     x: 0.0,
     y: 0.0,
@@ -385,8 +388,8 @@ impl LayerEntry {
             return Err(format!("width {width} must be above 0 and at most 1"));
         }
         let repeat = params.repeat.unwrap_or(1);
-        if repeat == 0 {
-            return Err("repeat must be at least 1".into());
+        if !(1..=MAX_REPEAT).contains(&repeat) {
+            return Err(format!("repeat {repeat} must be from 1 to {MAX_REPEAT}"));
         }
         let speed = params.speed.unwrap_or(Length::Bars(1.0));
         let is_zero = match speed {

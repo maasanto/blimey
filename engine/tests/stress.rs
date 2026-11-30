@@ -2,11 +2,17 @@
 //! engine.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use blimey_engine::look::Look;
-use blimey_engine::{FRAME_PERIOD, FakeClock, FakeDmx, MidiEvent, MidiSource, Show, run};
+use blimey_engine::rig::Rig;
+use blimey_engine::song::Song;
+use blimey_engine::{
+    CueAction, CueEvent, DmxSink, FRAME_PERIOD, FakeClock, FakeDmx, Frame, MidiEvent, MidiSource,
+    Show, run,
+};
 
 const SHOWS: [&str; 2] = [
     "../tests/fixtures/shows/demo",
@@ -153,6 +159,99 @@ impl MidiSource for Flood {
             *status |= 0x80;
         }
         Some(MidiEvent { at: until, message })
+    }
+}
+
+/// Keeps the cue events, to tell a cue that rendered from one dropped for panicking.
+#[derive(Default)]
+struct CueLog(Vec<CueEvent>);
+
+impl DmxSink for CueLog {
+    fn send(&mut self, _at: Duration, _frame: &Frame) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn cue(&mut self, event: &CueEvent) {
+        self.0.push(event.clone());
+    }
+}
+
+/// Fires every message at once, on the first poll.
+struct AtOnce(Vec<Vec<u8>>);
+
+impl MidiSource for AtOnce {
+    fn poll(&mut self, until: Duration) -> Option<MidiEvent> {
+        (!self.0.is_empty()).then(|| MidiEvent {
+            at: until,
+            message: self.0.remove(0),
+        })
+    }
+}
+
+/// Values a song file can hold that the builder never writes: each is refused at load, or
+/// renders without a cue failing and without a frame overrunning its slot. A hang here, such as a
+/// sparkle drawing each pixel `repeat` times, would freeze the light: no cue isolation stops it.
+#[test]
+fn extreme_layer_values_are_refused_or_render_within_the_frame() {
+    // 32 Art-Net universes of pixels, the most a rig may have.
+    let wall = "fixtures:\n  - { name: wall, type: pixel-grid, columns: 80, rows: 68, colour_order: RGB, output: artnet, universe: 1, address: 1, canvas: { x: 0, y: 0, width: 1, height: 1 } }\n";
+    let mut show = Show {
+        rig: Rig::parse(wall, Path::new(".")).unwrap(),
+        ..Show::default()
+    };
+    assert_eq!(show.rig.artnet_universes.len(), 32);
+    const FRAMES: u32 = 40;
+    let song = |layer: &str| {
+        format!(
+            "program: 1\ncues:\n  60:\n    name: extreme\n    type: pixel\n    layers:\n      - {layer}\n"
+        )
+    };
+    // A sparkle draws each pixel `repeat` times a frame: past the cap, it would overrun it.
+    for layer in [
+        "{ shape: fill, effect: sparkle, params: { repeat: 17 } }",
+        "{ shape: fill, effect: sparkle, params: { repeat: 4000000000 } }",
+    ] {
+        let refused = Song::parse("extreme", &song(layer), &show).err();
+        assert!(
+            refused.is_some_and(|error| error.to_string().contains("repeat")),
+            "{layer}: loaded"
+        );
+    }
+    for layer in [
+        "{ shape: fill, effect: sparkle, params: { repeat: 16, width: 0.001 } }",
+        "{ shape: fill, effect: noise, params: { phase: 1e300 } }",
+        "{ shape: fill, effect: noise, params: { phase: .inf } }",
+        "{ shape: fill, effect: noise, params: { phase: .nan } }",
+        "{ shape: checker, params: { width: 1e-300 } }",
+        "{ shape: stripes, effect: chase, params: { width: 1e-300, speed: 0.000000001 beats } }",
+        "{ shape: bar, effect: move, params: { repeat: 16, speed: 1000000000 bars } }",
+    ] {
+        let parsed = Song::parse("extreme", &song(layer), &show);
+        show.songs = vec![parsed.unwrap_or_else(|error| panic!("{layer}: {error}"))];
+        let mut sink = CueLog::default();
+        let started = Instant::now();
+
+        run(
+            &mut FakeClock::default(),
+            &mut AtOnce(vec![vec![0xC1, 1], vec![0x91, 60, 127]]),
+            &show,
+            &Look::default(),
+            &mut sink,
+            FRAMES,
+        )
+        .unwrap();
+
+        let elapsed = started.elapsed();
+        let failed: Vec<&CueEvent> = (sink.0.iter())
+            .filter(|event| event.action == CueAction::Fail)
+            .collect();
+        assert!(failed.is_empty(), "{layer}: the cue failed");
+        // Catches a hang, not a slow frame: the unoptimised test build is several times slower
+        // than the release build that plays shows.
+        assert!(
+            elapsed < FRAME_PERIOD * FRAMES * 4,
+            "{layer}: a second of show took {elapsed:?} to render"
+        );
     }
 }
 
