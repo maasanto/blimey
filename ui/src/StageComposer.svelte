@@ -74,6 +74,10 @@
   const TRAY_PX = 32;
   /** Areas are the editor's largest pictures: the engine's finest grid, `MAX_THUMBNAIL_SIDE`. */
   const FINEST_SIDE = 64;
+  /** Effects that draw anew each cycle rather than repeat it. */
+  const DRAWS_ANEW = ['sparkle', 'noise'];
+  /** A cycle shorter than this flickers past before the next could be fetched and drawn. */
+  const FOLLOWED_CYCLE_MS = 250;
   const tray = new Thumbnails();
   /** Each layer's shape, by index, to draw in its area. */
   const layerShapes = new Thumbnails();
@@ -121,11 +125,55 @@
   const patternRecipes = $derived(JSON.stringify(cue.layers.map(({ pattern }) => pattern)));
 
   $effect(() => {
-    const variants = JSON.parse(shapeRecipes).map((layer, index) => [index, layer]);
+    const variants = JSON.parse(shapeRecipes).map((layer, index) => [index, layer, { layer: index }]);
     const { seed } = cue;
     const shapeSong = song;
-    const timer = setTimeout(() => layerShapes.load(variants, seed, shapeSong, FINEST_SIDE), THUMBNAIL_DEBOUNCE_MS);
+    const timer = setTimeout(() => {
+      laterCycles.clear();
+      layerShapes.load(variants, seed, shapeSong, FINEST_SIDE);
+    }, THUMBNAIL_DEBOUNCE_MS);
     return () => clearTimeout(timer);
+  });
+
+  // Sparkle and noise draw anew each cycle, so while the lights preview the scene, their areas
+  // play the cycle the lights are in rather than the first on a loop; the next is fetched a cycle
+  // ahead, so it's in by its turn. Faster than the eye follows, they loop the first.
+  const laterCycles = new Thumbnails();
+  const cyclesDue = $derived(
+    JSON.stringify(
+      cue.layers.flatMap((layer, index) => {
+        const cycle = liveCycle(layer, index);
+        return cycle === undefined ? [] : [[index, cycle], [index, cycle + 1]];
+      }),
+    ),
+  );
+
+  /** Which cycle of the preview on the lights `layer`'s area is in, for a sparkle or noise to follow. */
+  function liveCycle(layer, index) {
+    const first = layerShapes.byKey[index];
+    const isFollowed = first?.cycle_ms >= FOLLOWED_CYCLE_MS && DRAWS_ANEW.includes(layer.effect);
+    if (!isFollowed || hidden[index] || engine.frame?.preview_ms == null) return undefined;
+    return Math.floor(areaClock / first.cycle_ms);
+  }
+
+  /** The picture of `layer`'s area to draw now: its first cycle until a later one is in. */
+  function areaPicture(layer, index) {
+    const cycle = liveCycle(layer, index);
+    return (cycle && laterCycles.byKey[`${index}@${cycle}`]) || layerShapes.byKey[index];
+  }
+
+  $effect(() => {
+    // Reruns as first cycles land too: `laterCycles` was cleared for them.
+    layerShapes.byKey;
+    const due = JSON.parse(cyclesDue).filter(([, cycle]) => cycle > 0);
+    const keys = due.map(([index, cycle]) => `${index}@${cycle}`);
+    untrack(() => {
+      const layers = JSON.parse(shapeRecipes);
+      laterCycles.keepOnly(keys);
+      due.forEach(([index, cycle], at) =>
+        laterCycles.add(keys[at], layers[index], cue.seed, song, FINEST_SIDE, { cycle, layer: index }),
+      );
+    });
   });
 
   $effect(() => {
@@ -307,7 +355,7 @@
 
 {#snippet shapes()}
   {#each cue.layers as layer, index (layer)}
-    {@const thumbnail = layerShapes.byKey[index]}
+    {@const thumbnail = areaPicture(layer, index)}
     {#if thumbnail && !hidden[index]}
       {@const area = areaOf(layer)}
       {@const frame = frameAt(thumbnail, areaClock)}
@@ -378,6 +426,7 @@
     </div>
     {#if tray.error}<p class="error" role="alert">Thumbnails: {tray.error}</p>{/if}
     {#if layerShapes.error}<p class="error" role="alert">Area shapes: {layerShapes.error}</p>{/if}
+    {#if laterCycles.error}<p class="error" role="alert">Area sparkles: {laterCycles.error}</p>{/if}
 
     <FrontView bind:this={frontView} locked overlay={areas} underlay={shapes} {caught} {crossedOut} />
 

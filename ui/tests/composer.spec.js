@@ -434,6 +434,52 @@ test.describe('on three rows of washes', () => {
     // Only the frames around each switch may disagree, while the stream catches up.
     expect(outOfStep).toBeLessThan(0.1);
   });
+
+  test("an area's sparkles flash with the lights, cycle after cycle", async ({ page, show, startEngine }) => {
+    // Half-second cycles, each drawing new flashes: a picture looping the first cycle flashes
+    // where the lights don't from the second on. Second in its stack, the sparkle draws from
+    // that layer's seed, not the cue's.
+    writeFileSync(
+      path.join(show, 'songs/quick-sparkle.yaml'),
+      'program: 9\nbpm: 120\ncues:\n  50:\n    name: quick-sparkle\n    type: pixel\n    layers:\n' +
+        '      - { shape: fill, params: { color: "#000000" } }\n' +
+        '      - { shape: fill, effect: sparkle, params: { color: amber, width: 0.25, speed: 1 beat } }\n',
+    );
+    const { url } = await startEngine({ look: DARK });
+    await page.goto(`${url}#builder/quick-sparkle/50`);
+    await expect(page.locator('[data-shape="1"] canvas')).toHaveAttribute('width', '64');
+
+    /** Over 6 s, of the moments a low fixture or the area under it is lit, the share they disagree. */
+    const outOfStep = await page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          let [lit, disagreements] = [0, 0];
+          const end = performance.now() + 6000;
+          const isBright = ([red]) => red > 96;
+          requestAnimationFrame(function sample(time) {
+            const shape = document.querySelector('[data-shape="1"]');
+            const canvas = shape.querySelector('canvas');
+            const area = shape.getBoundingClientRect();
+            for (const column of [1, 2, 3, 4]) {
+              const circle = document.querySelector(`[data-fixture="low-${column}"] circle`);
+              const dot = circle.getBoundingClientRect();
+              const x = Math.floor(((dot.x + dot.width / 2 - area.x) / area.width) * canvas.width);
+              const y = Math.floor(((dot.y + dot.height / 2 - area.y) / area.height) * canvas.height);
+              const isAreaLit = isBright(canvas.getContext('2d').getImageData(x, y, 1, 1).data);
+              const fill = parseInt(circle.getAttribute('fill').slice(1), 16);
+              const isLightLit = isBright([fill >> 16]);
+              if (!isAreaLit && !isLightLit) continue;
+              lit += 1;
+              disagreements += Number(isAreaLit !== isLightLit);
+            }
+            if (time < end) requestAnimationFrame(sample);
+            else resolve(disagreements / lit);
+          });
+        }),
+    );
+    // Only the frames around each flash's edges may disagree, while the stream catches up.
+    expect(outOfStep).toBeLessThan(0.25);
+  });
 });
 
 test('an old-form pixel cue opened and saved untouched saves as layers and plays the same', async ({ page, show, startEngine }) => {

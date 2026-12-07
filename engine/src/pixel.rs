@@ -695,19 +695,24 @@ pub const THUMBNAIL_BPM: f64 = 120.0;
 /// `THUMBNAIL_FRAMES` frames evenly over it, each the grid's colours
 /// row by row from the top left as the audience sees it, at full intensity. `show` gives the
 /// palettes, `bpm` and `time_signature` the song's beats and bars, `side` the grid's columns
-/// and rows, 1 to `MAX_THUMBNAIL_SIDE`.
+/// and rows, 1 to `MAX_THUMBNAIL_SIDE`, and `from_cycle` which cycle, counted from 0. A one-layer
+/// cue is drawn with the seed its layer gets `stack_index` layers up a cue, so a sparkle or
+/// noise lifted from a stack flashes as it does there.
 pub fn thumbnail(
     show: &Show,
     bpm: f64,
     time_signature: TimeSignature,
     cue: serde_json::Value,
     side: usize,
+    from_cycle: u32,
+    stack_index: usize,
 ) -> Result<(Duration, Vec<Vec<Rgb>>), String> {
     debug_assert!(
         (1..=MAX_THUMBNAIL_SIDE).contains(&side),
         "side {side} out of range"
     );
-    let scene = PixelScene::parse(show, time_signature, cue)?;
+    let mut scene = PixelScene::parse(show, time_signature, cue)?;
+    scene.seed ^= LAYER_SEED.wrapping_mul(stack_index as u64);
     let rig = Rig::parse(
         &format!(
             "fixtures:\n  - {{ name: sample, type: pixel-grid, columns: {side}, rows: {side}, colour_order: RGB, output: artnet, universe: 0, address: 1, canvas: {{ x: 0, y: 0, width: 1, height: 1 }} }}\n"
@@ -715,7 +720,14 @@ pub fn thumbnail(
         Path::new("."),
     )
     .expect("the sample grid fits the Art-Net universes");
-    let (length, frames) = cycle(&scene, &rig, bpm, time_signature, THUMBNAIL_FRAMES)?;
+    let (length, frames) = cycle(
+        &scene,
+        &rig,
+        bpm,
+        time_signature,
+        THUMBNAIL_FRAMES,
+        from_cycle,
+    )?;
     let frames = frames
         .into_iter()
         .map(|out| (rig.grids[0].pixel_colours(&out.enttec, &out.artnet)).collect());
@@ -724,13 +736,16 @@ pub fn thumbnail(
 
 /// How long `scene`'s cycle lasts, the longest of its moving layers' cycles and its layers'
 /// swells and pattern loops, 1 bar without any, beats running at `bpm` in `time_signature`;
-/// and `scene` drawn on `rig` at full intensity, `frame_count` frames evenly over it.
+/// and `scene` drawn on `rig` at full intensity, `frame_count` frames evenly over cycle
+/// `from_cycle`, counted from 0. Sparkle and noise draw anew each cycle, so only they differ
+/// from one cycle to the next.
 pub fn cycle(
     scene: &PixelScene,
     rig: &Rig,
     bpm: f64,
     time_signature: TimeSignature,
     frame_count: usize,
+    from_cycle: u32,
 ) -> Result<(Duration, Vec<Universes>), String> {
     let clock = ClockFollower::new(bpm, time_signature);
     let started = clock.moment(Duration::ZERO);
@@ -756,6 +771,8 @@ pub fn cycle(
         .unwrap_or_else(|| cycles_in_a_second(Length::Bars(1.0)));
     let cycle = Duration::try_from_secs_f64(1.0 / cycles_per_second)
         .map_err(|_| "speed is too long to render a cycle of".to_string())?;
+    Duration::try_from_secs_f64(cycle.as_secs_f64() * (f64::from(from_cycle) + 1.0))
+        .map_err(|_| format!("cycle {from_cycle} is too far from the note to render"))?;
     let timing = CueTiming {
         started,
         bar_line: Some(started),
@@ -766,7 +783,7 @@ pub fn cycle(
             enttec: [0; DMX_CHANNELS],
             artnet: ArtNetFrames::new(),
         };
-        let at = cycle.mul_f64(index as f64 / frame_count as f64);
+        let at = cycle.mul_f64(f64::from(from_cycle) + index as f64 / frame_count as f64);
         scene.draw(rig, &clock, timing, at, 1.0, &mut out);
         out
     });
@@ -1207,6 +1224,8 @@ mod tests {
             TimeSignature::default(),
             cue,
             THUMBNAIL_SIDE,
+            0,
+            0,
         )
         .unwrap();
 
@@ -1242,6 +1261,8 @@ mod tests {
                 TimeSignature::default(),
                 cue,
                 THUMBNAIL_SIDE,
+                0,
+                0,
             )
             .unwrap();
 
@@ -1278,6 +1299,8 @@ mod tests {
                 TimeSignature::default(),
                 cue,
                 THUMBNAIL_SIDE,
+                0,
+                0,
             )
             .unwrap();
             // Every fourth frame: 8 moments over the cycle.
@@ -1326,6 +1349,8 @@ mod tests {
             TimeSignature::default(),
             cue,
             THUMBNAIL_SIDE,
+            0,
+            0,
         )
         .unwrap();
 
@@ -1335,6 +1360,47 @@ mod tests {
             [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
             "every fourth frame: on each beat, dark half a beat after"
         );
+    }
+
+    /// Sparkle flashes anew each cycle, so the builder asks for the cycle the lights are in;
+    /// a move looks the same in every cycle.
+    #[test]
+    fn a_thumbnail_of_a_later_cycle_shows_new_sparkles_and_the_same_move() {
+        let layer = |effect: &str| serde_json::json!({ "shape": "fill", "effect": effect, "params": { "color": "#ff0000" } });
+        let render = |layers: serde_json::Value, from_cycle, stack_index| {
+            let cue =
+                serde_json::json!({ "name": "t", "type": "pixel", "seed": 3, "layers": layers });
+            let ts = TimeSignature::default();
+            thumbnail(
+                &Show::default(),
+                THUMBNAIL_BPM,
+                ts,
+                cue,
+                8,
+                from_cycle,
+                stack_index,
+            )
+        };
+        let alone = |effect: &str, from_cycle, stack_index| {
+            render(serde_json::json!([layer(effect)]), from_cycle, stack_index)
+                .unwrap()
+                .1
+        };
+
+        assert_ne!(alone("sparkle", 0, 0), alone("sparkle", 1, 0));
+        assert_eq!(alone("move", 0, 0), alone("move", 1, 0));
+
+        let dark = serde_json::json!({ "shape": "fill", "params": { "color": "#000000" } });
+        let second = render(serde_json::json!([dark, layer("sparkle")]), 1, 0).unwrap();
+        assert_eq!(
+            alone("sparkle", 1, 1),
+            second.1,
+            "lifted from second in its stack, a sparkle flashes as it does there"
+        );
+
+        let glacial = serde_json::json!([{ "shape": "fill", "effect": "sparkle", "params": { "color": "#ff0000", "speed": "1000000000000 bars" } }]);
+        let error = render(glacial, u32::MAX, 0).unwrap_err();
+        assert!(error.contains("too far"), "{error}");
     }
 
     #[test]

@@ -976,6 +976,10 @@ struct ThumbnailQuery {
     song: Option<String>,
     /// Columns and rows of the sample grid; `pixel::THUMBNAIL_SIDE` without one.
     side: Option<usize>,
+    /// Which cycle the frames span, counted from 0; the first without one.
+    cycle: Option<u32>,
+    /// Where in its cue's stack a one-layer cue's layer sits, from 0, for its seed; 0 without one.
+    layer: Option<usize>,
 }
 
 /// Works in show mode too: it renders on a sample grid and changes nothing.
@@ -1001,8 +1005,18 @@ async fn render_thumbnail(
                 }
                 None => (pixel::THUMBNAIL_BPM, TimeSignature::default()),
             };
-            let (cycle, frames) = pixel::thumbnail(&show, bpm, time_signature, cue, side)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let from_cycle = query.cycle.unwrap_or(0);
+            let stack_index = query.layer.unwrap_or(0);
+            let (cycle, frames) = pixel::thumbnail(
+                &show,
+                bpm,
+                time_signature,
+                cue,
+                side,
+                from_cycle,
+                stack_index,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             Ok(json!({
                 "columns": side,
                 "rows": side,
@@ -1108,6 +1122,7 @@ fn cue_thumbnail(rig: &Rig, song: &Song, cue: &Cue) -> Result<Value, String> {
                 pixel::THUMBNAIL_BPM,
                 song.time_signature,
                 pixel::PAD_THUMBNAIL_FRAMES,
+                0,
             )?;
             json!({ "frames": frames.iter().map(colours).collect::<Vec<_>>() })
         }
@@ -1741,6 +1756,8 @@ mod tests {
             let query = Query(ThumbnailQuery {
                 song: None,
                 side: None,
+                cycle: None,
+                layer: None,
             });
             let request = render_thumbnail(State(cues_show_api()), query, Ok(Json(cue)));
             tokio::pin!(request);
@@ -1764,6 +1781,8 @@ mod tests {
             let query = ThumbnailQuery {
                 song: song.map(str::to_owned),
                 side: None,
+                cycle: None,
+                layer: None,
             };
             let response = render_thumbnail(State(api), Query(query), Ok(Json(cue))).await;
             let status = response.status();
@@ -1782,6 +1801,8 @@ mod tests {
                 let query = ThumbnailQuery {
                     song: None,
                     side: Some(side),
+                    cycle: None,
+                    layer: None,
                 };
                 let response =
                     render_thumbnail(State(cues_show_api()), Query(query), Ok(Json(cue))).await;
