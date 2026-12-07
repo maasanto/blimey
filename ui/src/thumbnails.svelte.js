@@ -18,28 +18,57 @@ export class Thumbnails {
   /** Why thumbnails are missing, from the engine. */
   error = $state('');
   #generation = 0;
+  /** Keys asked for since the last `load` or `clear`, rendering or in. */
+  #asked = new Set();
 
   /**
-   * Renders each `[key, layer]` as a one-layer cue in `song`'s time signature on a
-   * `side` × `side` grid; what an earlier call returns late is dropped.
+   * Renders each `[key, layer, place]` as a one-layer cue in `song`'s time signature on a
+   * `side` × `side` grid; what an earlier call returns late is dropped. `place` is as `add`'s.
    */
   load(variants, seed, song, side) {
     this.#generation += 1;
-    const current = this.#generation;
+    this.#asked.clear();
     this.error = '';
-    const query = new URLSearchParams(song ? { song, side } : { side });
-    const path = `/api/pixel-thumbnail?${query}`;
-    for (const [key, layer] of variants) {
-      request('POST', path, { name: 'thumbnail', type: 'pixel', seed, layers: [layer] })
-        .then((thumbnail) => {
-          if (current === this.#generation) this.byKey = { ...this.byKey, [key]: thumbnail };
-        })
-        .catch((failure) => {
-          if (current !== this.#generation) return;
-          this.byKey = { ...this.byKey, [key]: null };
-          this.error = failure.message;
-        });
-    }
+    for (const [key, layer, place] of variants) this.add(key, layer, seed, song, side, place);
+  }
+
+  /**
+   * As `load` for one more key, unless already asked for, keeping what's rendering. `place`
+   * gives the `cycle` to render, 0 the first, and the `layer`'s index in its cue, for its seed.
+   */
+  add(key, layer, seed, song, side, { cycle = 0, layer: stackIndex = 0 } = {}) {
+    if (this.#asked.has(key)) return;
+    this.#asked.add(key);
+    const current = this.#generation;
+    const isCurrent = () => current === this.#generation && this.#asked.has(key);
+    const query = new URLSearchParams({
+      ...(song && { song }),
+      side,
+      ...(cycle && { cycle }),
+      ...(stackIndex && { layer: stackIndex }),
+    });
+    request('POST', `/api/pixel-thumbnail?${query}`, { name: 'thumbnail', type: 'pixel', seed, layers: [layer] })
+      .then((thumbnail) => {
+        if (isCurrent()) this.byKey = { ...this.byKey, [key]: thumbnail };
+      })
+      .catch((failure) => {
+        if (!isCurrent()) return;
+        this.byKey = { ...this.byKey, [key]: null };
+        this.error = failure.message;
+      });
+  }
+
+  /** Drops every key but `keys`, and drops what is still rendering for the others. */
+  keepOnly(keys) {
+    for (const key of this.#asked) if (!keys.includes(key)) this.#asked.delete(key);
+    this.byKey = Object.fromEntries(keys.filter((key) => key in this.byKey).map((key) => [key, this.byKey[key]]));
+  }
+
+  /** Drops every key and what is still rendering. */
+  clear() {
+    this.#generation += 1;
+    this.#asked.clear();
+    this.byKey = {};
   }
 }
 
